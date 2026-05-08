@@ -1,9 +1,9 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use anyhow::{Result, bail, Context};
 use chrono::Local;
+use tokio::sync::watch::Receiver;
 
 use crate::cli::{Args, parse_duration};
 use crate::config::{Config, resolve_provider_config};
@@ -22,27 +22,25 @@ pub struct Engine {
     test_runner: Option<TestRunner>,
     start_time: Instant,
     max_time_secs: Option<u64>,
-    shutdown: Arc<AtomicBool>,
-    created_branch: Option<String>,
+    shutdown: Receiver<bool>,
     dirty: bool,
+    verbose: bool,
 }
 
 impl Engine {
     pub async fn new(
         args: Args,
         cfg: Config,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Receiver<bool>,
     ) -> Result<Self> {
         let git = Git::new()?;
         let repo_root = git.repo_root().to_path_buf();
 
         let current_branch = git.current_branch()?;
-        let created_branch = if current_branch == "main" || current_branch == "master" {
+        if current_branch == "main" || current_branch == "master" {
             let timestamp = Local::now().format("%Y%m%d-%H%M").to_string();
-            Some(git.create_and_switch_branch(&timestamp)?)
-        } else {
-            None
-        };
+            let _ = git.create_and_switch_branch(&timestamp)?;
+        }
 
         let include_globs = args.include.as_ref().map(|v| v.to_vec());
         let exclude_globs = args.exclude.as_ref().map(|v| v.to_vec());
@@ -55,6 +53,23 @@ impl Engine {
         let provider = build_provider_from_config(&args, &cfg)?;
         let transformer = Transformer::new(provider);
 
+        // Warn if API key appears to be missing for cloud providers
+        let provider_name = args.provider.as_ref()
+            .cloned()
+            .or_else(|| std::env::var("CODE_ANT_PROVIDER").ok())
+            .or_else(|| cfg.provider.default.clone())
+            .unwrap_or_else(|| "ollama_cloud".to_string());
+        let entry = cfg.provider.entries.get(&provider_name);
+        let has_api_key = args.api_key.is_some()
+            || std::env::var("CODE_ANT_API_KEY").is_ok()
+            || entry.and_then(|e| e.api_key.as_ref()).is_some();
+        if !has_api_key && provider_name != "ollama_local" && provider_name != "mock" {
+            eprintln!("WARNING: No API key configured for provider '{}'. Set it via:", provider_name);
+            eprintln!("  --api-key <key>");
+            eprintln!("  CODE_ANT_API_KEY env var");
+            eprintln!("  [provider.{}] api_key = \"...\" in ~/.code-ant/config.toml", provider_name);
+        }
+
         let test_runner = if args.skip_tests {
             None
         } else {
@@ -66,6 +81,7 @@ impl Engine {
         };
 
         let max_time_secs = args.max_time.as_ref().map(|s| parse_duration(s)).transpose()?;
+        let verbose = args.verbose;
 
         if args.skip_tests {
             eprintln!("WARNING: --skip-tests is active. Test verification is disabled. Changes may be committed without validation.");
@@ -80,21 +96,34 @@ impl Engine {
             start_time: Instant::now(),
             max_time_secs,
             shutdown,
-            created_branch,
             dirty: false,
+            verbose,
         })
     }
 
     pub async fn run(&mut self) -> Result<RunSummary> {
         let files = self.crawler.crawl()?;
+        let total_files = files.len();
         let mut commits = 0u64;
         let mut distinct_files: HashSet<String> = HashSet::new();
+        let mut file_idx = 0usize;
+
+        if self.verbose {
+            println!("[code-ant] Starting scan: {} files found", total_files);
+        }
 
         for file in &files {
-            if self.should_stop(commits, &distinct_files) {
+            file_idx += 1;
+            if *self.shutdown.borrow() {
+                if self.verbose {
+                    println!("[code-ant] Shutdown requested — stopping");
+                }
                 break;
             }
-            if self.shutdown.load(Ordering::SeqCst) {
+            if self.should_stop(commits, &distinct_files) {
+                if self.verbose {
+                    println!("[code-ant] Threshold reached — stopping");
+                }
                 break;
             }
 
@@ -107,10 +136,16 @@ impl Engine {
             let rel_str = rel_path.to_string_lossy().to_string();
             let language = language_from_extension(file);
 
+            if self.verbose {
+                println!("[code-ant] [{}/{}] Analysing {}", file_idx, total_files, rel_str);
+            }
+
             let content = match std::fs::read_to_string(file) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("Skipping {}: cannot read: {}", rel_str, e);
+                    if self.verbose {
+                        println!("[code-ant]   Skipping {}: cannot read: {}", rel_str, e);
+                    }
                     continue;
                 }
             };
@@ -120,16 +155,30 @@ impl Engine {
             ).await {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("Skipping {}: model error: {}", rel_str, e);
+                    if self.verbose {
+                        println!("[code-ant]   Skipping {}: model error: {}", rel_str, e);
+                    } else {
+                        eprintln!("Skipping {}: model error: {}", rel_str, e);
+                    }
                     continue;
                 }
             };
 
+            if self.verbose && candidates.is_empty() {
+                println!("[code-ant]   No improvements found");
+            }
+
             for candidate in candidates {
-                if self.should_stop(commits, &distinct_files) {
+                if *self.shutdown.borrow() {
+                    if self.verbose {
+                        println!("[code-ant] Shutdown requested — stopping");
+                    }
                     break;
                 }
-                if self.shutdown.load(Ordering::SeqCst) {
+                if self.should_stop(commits, &distinct_files) {
+                    if self.verbose {
+                        println!("[code-ant] Threshold reached — stopping");
+                    }
                     break;
                 }
                 if let Err(e) = self.git.verify_clean() {
@@ -150,6 +199,10 @@ impl Engine {
                     continue;
                 }
 
+                if self.verbose {
+                    println!("[code-ant]   Applying: {}", candidate.description);
+                }
+
                 // Apply transformation
                 self.dirty = true;
                 std::fs::write(file, &candidate.new_content)
@@ -157,13 +210,20 @@ impl Engine {
 
                 // Syntax validation
                 if !is_syntax_valid(file, &language) {
-                    eprintln!("Skipping {}: transformation produced invalid syntax", rel_str);
+                    if self.verbose {
+                        println!("[code-ant]   Rollback: invalid syntax produced");
+                    } else {
+                        eprintln!("Skipping {}: transformation produced invalid syntax", rel_str);
+                    }
                     self.git.checkout_file(file)?;
                     self.dirty = false;
                     continue;
                 }
 
                 // Run tests
+                if self.verbose {
+                    println!("[code-ant]   Running test suite...");
+                }
                 let tests_pass = if let Some(runner) = &self.test_runner {
                     runner.run()?
                 } else {
@@ -171,10 +231,18 @@ impl Engine {
                 };
 
                 if !tests_pass {
-                    eprintln!("Tests failed for {}. Rolling back.", rel_str);
+                    if self.verbose {
+                        println!("[code-ant]   Rollback: tests failed");
+                    } else {
+                        eprintln!("Tests failed for {}. Rolling back.", rel_str);
+                    }
                     self.git.checkout_file(file)?;
                     self.dirty = false;
                     continue;
+                }
+
+                if self.verbose {
+                    println!("[code-ant]   Tests passed — committing");
                 }
 
                 // Commit
@@ -185,6 +253,15 @@ impl Engine {
 
                 commits += 1;
                 distinct_files.insert(rel_str.clone());
+
+                if self.verbose {
+                    println!(
+                        "[code-ant]   Committed (total: {}, distinct files: {}, elapsed: {:.1}s)",
+                        commits,
+                        distinct_files.len(),
+                        self.start_time.elapsed().as_secs_f64()
+                    );
+                }
             }
         }
 
@@ -218,6 +295,9 @@ impl Engine {
 
     pub fn cleanup(&self) -> Result<()> {
         if self.dirty {
+            if self.verbose {
+                eprintln!("[code-ant] Cleaning up dirty working tree...");
+            }
             self.git.reset_hard_to_head()?;
         }
         Ok(())

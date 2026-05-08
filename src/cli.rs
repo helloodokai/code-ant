@@ -36,6 +36,9 @@ pub struct Args {
 
     #[arg(long, help = "API key for model provider")]
     pub api_key: Option<String>,
+
+    #[arg(short, long, help = "Enable verbose progress output")]
+    pub verbose: bool,
 }
 
 pub fn parse_duration(s: &str) -> anyhow::Result<u64> {
